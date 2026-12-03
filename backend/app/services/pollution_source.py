@@ -21,12 +21,11 @@ class PollutionSourceService(BaseModuleService):
         items, total = super().list_entries(filters=filters, keyword=keyword, status=status, page=page, size=size)
         for item in items:
             area = item.get("排查区域", "")
-            quality = [r for r in store.rows("water_quality") if area in r.get("监测站点", "")]
-            nutrient = [r for r in store.rows("nutrient_monitor") if area in r.get("监测站点", "")]
-            assessment = [r for r in store.rows("assessment_report") if area in r.get("评价海域", "")]
-            item["_link_quality"] = len(quality)
-            item["_link_nutrient"] = len(nutrient)
-            item["_link_assessment"] = len(assessment)
+            # 工作台和评价链路共用 CrossModule.pollution_material 这一处读取。
+            material = CrossModule.pollution_material(store, area)
+            item["_link_quality"] = material["water_quality_records"]
+            item["_link_nutrient"] = material["nutrient_records"]
+            item["_link_assessment"] = material["assessment_reports"]
             item["_pollution_level"] = "严重" if item.get("status") == "已确认" else "排查中"
         return items, total
 

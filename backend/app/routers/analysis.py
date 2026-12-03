@@ -51,8 +51,9 @@ def chain_bio_assessment(area: str = Query(..., description="评估区域")) -> 
 
 @router.get("/chain/pollution-to-assessment")
 def chain_pollution_assessment(area: str = Query(..., description="排查区域")) -> dict:
-    """链路4: 污染源→水质+营养盐→评价报告"""
-    return CrossModule.chain_pollution_to_assessment(store, area)
+    """链路4: 污染源→水质+营养盐→评价报告（与工作台共用同一份海域材料读取）"""
+    with store.snapshot():
+        return CrossModule.chain_pollution_to_assessment(store, area)
 
 
 @router.get("/chain/voyage-to-coop")
@@ -91,8 +92,9 @@ def cross_reference(module: str) -> dict:
     svc = service_for(module)
     if svc is None:
         return {"module": module, "linked": False, "error": "未知模块"}
-    snap = svc.domain_snapshot()
-    cross = svc.cross_module_snapshot() if hasattr(svc, 'cross_module_snapshot') else {}
+    with store.snapshot():
+        snap = svc.domain_snapshot()
+        cross = svc.cross_module_snapshot() if hasattr(svc, 'cross_module_snapshot') else {}
     return {"module": module, "snapshot": snap, "cross_links": cross}
 
 
@@ -167,6 +169,11 @@ def biodiversity_hotspot() -> dict:
 @router.get("/pollution-risk-map")
 def pollution_risk_map() -> dict:
     """污染风险空间分布"""
+    with store.snapshot():
+        return _pollution_risk_map()
+
+
+def _pollution_risk_map() -> dict:
     pollution = store.rows("pollution_source")
     areas = {}
     for p in pollution:

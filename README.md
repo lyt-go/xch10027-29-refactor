@@ -75,3 +75,20 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 污染海域材料与范围核对
+
+污染源工作台与评价链路不再各自拼查询，统一走 `CrossModule.pollution_material()`；
+一次请求包在 `store.snapshot()` 里，水质异常数、污染确认状态和来源记录属于同一轮批次。
+原有链路输出仍由 `legacy_material()` 投影，字段口径不变。
+
+| 接口 | 用途 |
+| --- | --- |
+| `POST /api/analysis/scope-check?area=...` | 排查员打开范围核对，返回同轮材料与核对号；`interrupt_when_abnormal=2` 可在读出异常数后模拟中断 |
+| `GET /api/analysis/scope-check/{check_id}` | 按核对号回查原批次、由谁重建、这次提交能否继续 |
+| `POST /api/analysis/scope-check/{check_id}/resume` | 断线恢复：批次未被改写则沿用成套原结果，否则转“待重新核对”并写明责任 |
+| `POST /api/analysis/scope-check/{check_id}/submit?report_id=...` | 编制人确认当轮材料并实际提交报告 |
+| `GET /api/chain/pollution-to-assessment/scope?area=...` | 评价链路入口的同轮严格范围材料（可带 `check_id` 回放） |
+
+范围核对只认本海域解析出的站点集合：属于另一海域的污染调查、同名前缀但不属本范围的记录都不计入；
+没有营养盐记录的区域仍返回 `nutrient_records=0` 和全零的 `nutrient_values`。

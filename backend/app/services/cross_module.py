@@ -1,7 +1,14 @@
-"""跨模块数据链路: 领域服务间共享查询与聚合计算。完整支持7条数据链路分析。"""
+"""跨模块数据链路: 领域服务间共享查询与聚合计算。完整支持7条数据链路分析。
+
+污染海域材料只有一处读取入口 (:meth:`CrossModule.pollution_material`)：
+污染源工作台和评价链路都从这里取同一轮的水质/污染/营养盐/评价数据，
+不要再各自拼一遍查询。
+"""
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import hashlib
+import json
 from typing import Any
 
 
@@ -64,8 +71,154 @@ class CrossModule:
 
     @staticmethod
     def pollution_for_area(store, area: str) -> list[dict]:
+        """原海域查法：排查区域与海域名精确匹配（保留给既有调用）。"""
         return [r for r in store.rows("pollution_source")
                 if r.get("排查区域") == area]
+
+    # ── 污染海域材料：唯一读取入口 ──────────────────────────
+
+    @staticmethod
+    def scope_stations(store, area: str) -> set[str]:
+        """把海域名/站点名解析成本轮核对允许的站点集合。
+
+        站点名 → 它所属海域内的全部站点；海域名 → 该海域内的全部站点；
+        未登记的名称（如测试用的 area_a1）→ 只认它自己，避免模糊匹配。
+        """
+        area = str(area or "").strip()
+        if not area:
+            return {""}
+        stations = store.rows("station_register")
+        names = {str(s.get("站点名称") or "").strip() for s in stations}
+        names.discard("")
+        if area in names:
+            sea = next((s.get("所属海域") for s in stations
+                        if s.get("站点名称") == area), None)
+            scoped = {str(s.get("站点名称") or "").strip() for s in stations
+                      if s.get("所属海域") == sea}
+            scoped.discard("")
+            return scoped or {area}
+        scoped = {str(s.get("站点名称") or "").strip() for s in stations
+                  if s.get("所属海域") == area}
+        scoped.discard("")
+        return scoped or {area}
+
+    @staticmethod
+    def _matches_scope(value, area: str, scoped: set[str] | None, strict: bool,
+                       exact: bool = False) -> bool:
+        text = str(value or "")
+        if not text:
+            return False
+        if strict:
+            return text == area or text in (scoped or set())
+        return text == area if exact else area in text
+
+    @staticmethod
+    def abnormal_row(row: dict) -> bool:
+        """异常口径：显式 abnormal 标记，或状态本身就是异常/预警。"""
+        return bool(row.get("abnormal")) or row.get("status") in ("异常数据", "超标预警")
+
+    @staticmethod
+    def _batch_digest(modules: dict[str, list[dict]]) -> str:
+        payload = []
+        for name, rows in sorted(modules.items()):
+            payload.append([
+                name,
+                sorted(
+                    (row.get("id"), row.get("status"), CrossModule.abnormal_row(row))
+                    for row in rows
+                ),
+            ])
+        return hashlib.sha256(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+    @staticmethod
+    def pollution_material(store, area: str, *, strict: bool = False) -> dict[str, Any]:
+        """污染海域材料：工作台与评价链路共用的唯一读取入口。
+
+        ``strict=False`` 保持原海域查法口径（水质/营养盐/评价按包含匹配，
+        污染排查按排查区域精确匹配），供既有链路输出使用。
+        ``strict=True`` 供范围核对使用：只认本海域解析出的站点集合，
+        另一海域的污染调查、同名但不在本范围的记录都不计入。
+
+        所有模块在同一次调用里读同一个 store 上下文；路由把整个请求放进
+        ``store.snapshot()``，因此结果属于同一轮批次。
+        """
+        area = str(area or "").strip()
+        # 同一轮里每个模块只读一次，避免同一请求内两次 SELECT 之间被并发写插入。
+        rows_water = store.rows("water_quality")
+        rows_pollution = store.rows("pollution_source")
+        rows_nutrient = store.rows("nutrient_monitor")
+        rows_assessment = store.rows("assessment_report")
+        scoped = CrossModule.scope_stations(store, area) if strict else None
+        quality = [
+            r for r in rows_water
+            if CrossModule._matches_scope(r.get("监测站点"), area, scoped, strict)
+        ]
+        pollution = [
+            r for r in rows_pollution
+            if CrossModule._matches_scope(
+                r.get("排查区域"), area, scoped, strict, exact=not strict)
+        ]
+        nutrient = [
+            r for r in rows_nutrient
+            if CrossModule._matches_scope(r.get("监测站点"), area, scoped, strict)
+        ]
+        assessment = [
+            r for r in rows_assessment
+            if CrossModule._matches_scope(r.get("评价海域"), area, scoped, strict)
+        ]
+        confirmed = sum(1 for r in pollution if r.get("status") == "已确认")
+        abnormal_quality = sum(1 for r in quality if CrossModule.abnormal_row(r))
+        nutrient_warnings = sum(1 for r in nutrient if r.get("status") == "超标预警")
+        statuses = {
+            status: sum(1 for r in pollution if r.get("status") == status)
+            for status in ("待排查", "排查中", "已提交", "已确认")
+        }
+        material = {
+            "area": area,
+            "scope": {
+                "strict": strict,
+                "stations": sorted(scoped) if scoped else ([area] if area else []),
+            },
+            "pollution_sources": len(pollution),
+            "confirmed_sources": confirmed,
+            "water_quality_records": len(quality),
+            "abnormal_quality": abnormal_quality,
+            "nutrient_records": len(nutrient),
+            "nutrient_warnings": nutrient_warnings,
+            "assessment_reports": len(assessment),
+            "risk": "高风险" if confirmed > 0 else ("中等" if pollution else "低风险"),
+            "pollution_confirmed": confirmed > 0,
+            "pollution_statuses": statuses,
+            "nutrient_values": CrossModule._extract_nutrient_vals(nutrient),
+            "batch": CrossModule._batch_digest({
+                "water_quality": quality,
+                "pollution_source": pollution,
+                "nutrient_monitor": nutrient,
+                "assessment_report": assessment,
+            }),
+            "source_records": {
+                "water_quality": quality,
+                "pollution_source": pollution,
+                "nutrient_monitor": nutrient,
+                "assessment_report": assessment,
+            },
+        }
+        return material
+
+    @staticmethod
+    def legacy_material(material: dict[str, Any]) -> dict[str, Any]:
+        """链路原有返回字段口径：只投影既有键，保持输出不变。"""
+        return {
+            key: material[key]
+            for key in (
+                "area", "pollution_sources", "confirmed_sources",
+                "water_quality_records", "abnormal_quality",
+                "nutrient_records", "nutrient_warnings",
+                "assessment_reports", "risk",
+            )
+        }
 
     @staticmethod
     def biodiversity_for_area(store, area: str) -> list[dict]:
@@ -286,20 +439,7 @@ class CrossModule:
 
     @staticmethod
     def chain_pollution_to_assessment(store, area: str) -> dict:
-        pollution = CrossModule.pollution_for_area(store, area)
-        quality = [r for r in store.rows("water_quality") if area in r.get("监测站点", "")]
-        nutrient = [r for r in store.rows("nutrient_monitor") if area in r.get("监测站点", "")]
-        assessment = [r for r in store.rows("assessment_report") if area in r.get("评价海域", "")]
-        confirmed = sum(1 for r in pollution if r.get("status") == "已确认")
-        abnormal_quality = sum(1 for r in quality if r.get("abnormal"))
-        nutrient_warnings = sum(1 for r in nutrient if r.get("status") == "超标预警")
-        return {
-            "area": area, "pollution_sources": len(pollution),
-            "confirmed_sources": confirmed, "water_quality_records": len(quality),
-            "abnormal_quality": abnormal_quality, "nutrient_records": len(nutrient),
-            "nutrient_warnings": nutrient_warnings, "assessment_reports": len(assessment),
-            "risk": "高风险" if confirmed > 0 else ("中等" if len(pollution) > 0 else "低风险"),
-        }
+        return CrossModule.legacy_material(CrossModule.pollution_material(store, area))
 
     # ── 综合看板 ────────────────────────────────────────────
 
